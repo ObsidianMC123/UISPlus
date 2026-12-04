@@ -59,6 +59,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -88,6 +89,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -96,6 +100,7 @@ import kotlinx.coroutines.withContext
 import vn.uisplus.data.AppData
 import vn.uisplus.data.ClassSession
 import vn.uisplus.data.VN_ZONE
+import vn.uisplus.notes.CameraGrab
 import vn.uisplus.notes.Note
 import vn.uisplus.notes.NoteStore
 import vn.uisplus.notes.Thumbs
@@ -295,6 +300,14 @@ fun LocalPhoto(name: String, modifier: Modifier, maxPx: Int, contentScale: Conte
 /** Ve tren cung HomeScreen: editor ghi bai toan man hinh. */
 @Composable
 fun NotesEditorHost(d: AppData) {
+    val ctx = LocalContext.current
+    // v1.10.1: app bi he thong kill luc dang o Camera goc -> mo lai dung ghi bai do de lay anh
+    LaunchedEffect(Unit) {
+        if (NotesUi.editing == null) {
+            val s = withContext(Dispatchers.IO) { NoteStore.load(ctx); CameraGrab.session(ctx) }
+            if (s != null && NotesUi.editing == null) NotesUi.open(s.note)
+        }
+    }
     val n = NotesUi.editing
     AnimatedVisibility(
         visible = n != null,
@@ -331,9 +344,37 @@ private fun NoteEditor(d: AppData, start: Note, autoCamera: Boolean, onClose: ()
         if (c == saved) return
         val out = c.copy(updatedAt = System.currentTimeMillis())
         saved = c
+        CameraGrab.updateNote(ctx, out)
         if (sync) NoteStore.upsert(ctx, out) else scope.launch(Dispatchers.IO) { NoteStore.upsert(ctx, out) }
     }
-    fun close() { save(sync = true); onClose() }
+    fun close() { save(sync = true); CameraGrab.clear(ctx); onClose() }
+
+    // v1.10.1: phien chup bang app Camera goc (anh chup xong tu lay ve khi quay lai app)
+    var camOn by remember { mutableStateOf(CameraGrab.session(ctx)?.note?.id == start.id) }
+    var grabbing by remember { mutableStateOf(false) }
+    var grabbedTotal by remember { mutableStateOf(0) }
+    fun grab() {
+        if (!camOn || grabbing) return
+        grabbing = true
+        scope.launch {
+            var got = 0
+            // MIUI ghi anh xong hoi tre sau khi bam chup -> quet 2 lan
+            for (wait in longArrayOf(350L, 1500L)) {
+                delay(wait)
+                val names = withContext(Dispatchers.IO) { CameraGrab.collect(ctx, n.id) }
+                if (names.isNotEmpty()) { n = n.copy(photos = n.photos + names); save(); got += names.size }
+            }
+            grabbing = false
+            grabbedTotal += got
+            if (got > 0) Toast.makeText(ctx, "Đã thêm $got ảnh từ Camera", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) grab() }
+        owner.lifecycle.addObserver(obs)
+        onDispose { owner.lifecycle.removeObserver(obs) }
+    }
 
     // tu luu sau 0,8 s khong go
     LaunchedEffect(n, title.text, body.text) { delay(800); save() }
@@ -346,7 +387,8 @@ private fun NoteEditor(d: AppData, start: Note, autoCamera: Boolean, onClose: ()
             if (ok && f.length() > 0) { n = n.copy(photos = n.photos + name); save() } else NoteStore.deletePhoto(ctx, name)
         }
     }
-    fun shoot() {
+    /** Cach cu (v1.10.0): Camera o che do chup-1-tam qua TakePicture - du phong khi khong co quyen doc anh. */
+    fun legacyShoot() {
         val name = NoteStore.newPhotoName()
         val f = NoteStore.photoFile(ctx, name)
         val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
@@ -355,6 +397,19 @@ private fun NoteEditor(d: AppData, start: Note, autoCamera: Boolean, onClose: ()
             pendingShot = null
             Toast.makeText(ctx, "Máy không có app camera", Toast.LENGTH_SHORT).show()
         }
+    }
+    fun openCamera() {
+        if (CameraGrab.launch(ctx, current())) camOn = true else legacyShoot()
+    }
+    val askRead = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) openCamera() else {
+            Toast.makeText(ctx, "Chưa cho quyền đọc ảnh nên dùng chế độ chụp nhanh", Toast.LENGTH_LONG).show()
+            legacyShoot()
+        }
+    }
+    /** v1.10.1: mo HAN app Camera goc (day du che do), quay lai app thi tu lay anh vua chup. */
+    fun shoot() {
+        if (CameraGrab.hasPermission(ctx)) openCamera() else askRead.launch(CameraGrab.permission)
     }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
@@ -418,6 +473,17 @@ private fun NoteEditor(d: AppData, start: Note, autoCamera: Boolean, onClose: ()
                     SmallAction(Ic.Photo, if (importing) "Đang thêm…" else "Từ thư viện", Modifier.weight(1f)) {
                         pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     }
+                }
+                if (camOn) {
+                    Text(
+                        when {
+                            grabbing -> "Đang lấy ảnh từ Camera…"
+                            grabbedTotal > 0 -> "Đã lấy $grabbedTotal ảnh từ Camera · bấm Chụp bảng để chụp thêm"
+                            else -> "Ảnh chụp bằng Camera sẽ tự thêm vào đây khi quay lại app"
+                        },
+                        Modifier.padding(bottom = 4.dp),
+                        color = Ui.Sub, style = MaterialTheme.typography.bodySmall,
+                    )
                 }
                 if (n.photos.isNotEmpty()) {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
@@ -490,6 +556,7 @@ private fun NoteEditor(d: AppData, start: Note, autoCamera: Boolean, onClose: ()
                 val id = n.id
                 scope.launch(Dispatchers.IO) { NoteStore.delete(ctx, id) }
                 n.photos.forEach { Thumbs.evict(it) }
+                CameraGrab.clear(ctx)
                 saved = current() // khong luu lai nua
                 onClose()
             }) { Text("Xóa", color = Ui.Brand) }
